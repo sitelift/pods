@@ -11,8 +11,8 @@ use zbus::export::futures_core::Stream;
 use zbus::{Connection, Message, MessageStream, Variant};
 
 use super::{
-    PLAYER_CALL_TIMEOUT_MS, PLAYER_PATH, PLAYER_PREFIX, PLAYING, ask_each, queue, reads_playing,
-    run, within,
+    PLAYER_CALL_TIMEOUT_MS, PLAYER_NAMESPACE, PLAYER_PATH, Playback, ask_each, queue,
+    reads_playing, run, within,
 };
 use crate::daemon::link::Input;
 use crate::daemon::paused::{on_paused_clock, peers};
@@ -31,7 +31,9 @@ fn reply(body: &(impl zbus::export::serde::Serialize + zbus::DynamicType)) -> Me
 
 #[test]
 fn only_the_string_playing_in_a_variant_reads_as_playing() {
-    assert!(reads_playing(&reply(&Variant::from(PLAYING))));
+    assert!(reads_playing(&reply(&Variant::from(
+        Playback::Playing.as_str()
+    ))));
     let long = "Playing".repeat(10_000);
     let refused = [
         reply(&Variant::from("Paused")),
@@ -39,7 +41,9 @@ fn only_the_string_playing_in_a_variant_reads_as_playing() {
         reply(&Variant::from("Playing ")),
         reply(&Variant::from(long.as_str())),
         reply(&Variant::from(1_u32)),
-        reply(&Variant::Variant(Box::new(Variant::from(PLAYING)))),
+        reply(&Variant::Variant(Box::new(Variant::from(
+            Playback::Playing.as_str(),
+        )))),
         reply(&()),
     ];
     for refused in refused {
@@ -86,11 +90,14 @@ async fn serve_one_player(
         }
         match member.as_str() {
             "ListNames" => {
-                peer.reply(&header, &vec![format!("{PLAYER_PREFIX}one")])
+                peer.reply(&header, &vec![format!("{PLAYER_NAMESPACE}.one")])
                     .await
             }
             "GetNameOwner" => peer.reply(&header, &OWNER).await,
-            "Get" => peer.reply(&header, &Variant::from(PLAYING)).await,
+            "Get" => {
+                peer.reply(&header, &Variant::from(Playback::Playing.as_str()))
+                    .await
+            }
             _ => peer.reply(&header, &()).await,
         }
         .unwrap();

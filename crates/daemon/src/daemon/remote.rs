@@ -23,20 +23,12 @@ use super::bluez::{
 use super::dbus::failure;
 use super::log;
 use super::media::{
-    self, PLAYER_CALL_TIMEOUT_MS, PLAYER_INTERFACE, PLAYING, PROPERTIES, ask_each, owner_of,
-    status_of, within,
+    self, PLAYER_CALL_TIMEOUT_MS, PLAYER_INTERFACE, PLAYER_NAMESPACE, PLAYER_PATH, PROPERTIES,
+    Playback, ask_each, owner_of, playback_of, within,
 };
 
 /// The one player, on the system bus connection that registered it.
 const REMOTE_PATH: &str = "/pods/player";
-
-const CALLS_RULE: &str = "type='method_call',path='/pods/player'";
-
-/// A player's status changes; the sender is the player's unique name.
-const STATUS_RULE: &str = "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/mpris/MediaPlayer2',arg0='org.mpris.MediaPlayer2.Player'";
-
-/// A player opening or closing, which can change the status the pods read.
-const PLAYERS_RULE: &str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'";
 
 /// What BlueZ calls on a press, after `media_player_play` to `media_player_previous` in its `profiles/audio/media.c`.
 const COMMANDS: [&str; 5] = ["Play", "Pause", "Stop", "Next", "Previous"];
@@ -49,11 +41,6 @@ const FLAGS: [&str; 5] = [
     "CanGoNext",
     "CanGoPrevious",
 ];
-
-const PAUSED: &str = "Paused";
-
-/// Told to BlueZ for a player neither playing nor paused, and for no player.
-const STOPPED: &str = "Stopped";
 
 const STATUS: &str = "PlaybackStatus";
 
@@ -77,7 +64,7 @@ pub(super) async fn run(session: Connection, mut media: watch::Receiver<MediaAda
                 connection,
                 registered: BTreeSet::new(),
                 losses: media.borrow().losses,
-                status: STOPPED,
+                told: None,
                 errors: &mut errors,
             };
             if remote.serve(&mut desktop, &mut media).await.is_break() {
@@ -110,12 +97,19 @@ struct Desktop {
 struct Player {
     listed: usize,
     owner: PlayerOwner,
-    status: String,
+    playback: Playback,
 }
 
 impl Desktop {
+    /// A player's status changes, whose sender is its unique name, and players opening or closing.
     async fn subscribe(session: Connection) -> zbus::Result<Self> {
-        let signals = subscribe(&session, &[STATUS_RULE, PLAYERS_RULE]).await?;
+        let changes = format!(
+            "type='signal',interface='{PROPERTIES}',member='PropertiesChanged',path='{PLAYER_PATH}',arg0='{PLAYER_INTERFACE}'"
+        );
+        let players = format!(
+            "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='{PLAYER_NAMESPACE}'"
+        );
+        let signals = subscribe(&session, &[&changes, &players]).await?;
         Ok(Self {
             session,
             signals,
@@ -136,7 +130,8 @@ impl Desktop {
         };
         let playing = changed
             .get(STATUS)
-            .is_some_and(|status| <&str>::try_from(status) == Ok(PLAYING));
+            .and_then(|status| <&str>::try_from(status).ok())
+            .is_some_and(|status| Playback::read(status) == Playback::Playing);
         if playing {
             let sender = header.sender().map(UniqueName::as_str);
             self.recent = sender.and_then(PlayerOwner::new);
@@ -144,8 +139,8 @@ impl Desktop {
         changed.contains_key(STATUS) || invalidated.contains(&STATUS)
     }
 
-    /// The player a press goes to: a playing one, the recent one first; else the recent one; else the first listed.
-    async fn choose(&self) -> Option<Player> {
+    /// The player a press goes to: a playing one, the recent one first; else the recent one; else the first listed; a playing one becomes the recent one.
+    async fn choose(&mut self) -> Option<Player> {
         let names = match media::list_players(&self.session).await {
             Ok(names) => names,
             Err(error) => {
@@ -158,10 +153,18 @@ impl Desktop {
         let listed = names.into_iter().enumerate().collect();
         let players = ask_each(listed, |(listed, name)| self.read(listed, name)).await;
         let recent = self.recent.as_ref();
-        players.into_iter().min_by_key(|player| {
-            let playing = player.status == PLAYING;
+        let chosen = players.into_iter().min_by_key(|player| {
+            let playing = player.playback == Playback::Playing;
             (!playing, Some(&player.owner) != recent, player.listed)
-        })
+        });
+        // A player playing since before the daemon started sent no `Playing` to remember it by.
+        if let Some(player) = chosen
+            .as_ref()
+            .filter(|player| player.playback == Playback::Playing)
+        {
+            self.recent = Some(player.owner.clone());
+        }
+        chosen
     }
 
     /// The player that owns `name` now, with its status; one that does not answer is left out.
@@ -169,11 +172,11 @@ impl Desktop {
         let owner = within(owner_of(&self.session, name)).await??;
         let asked = (PLAYER_INTERFACE, STATUS);
         let call = media::call(&self.session, &owner, PROPERTIES, "Get", &asked);
-        let status = status_of(&within(call).await?.ok()?)?;
+        let playback = playback_of(&within(call).await?.ok()?)?;
         Some(Player {
             listed,
             owner,
-            status,
+            playback,
         })
     }
 
@@ -200,13 +203,9 @@ impl Desktop {
     }
 }
 
-/// The status as BlueZ's `play_status_to_val` reads it, which knows only its own words.
-fn bluez_status(player: Option<&Player>) -> &'static str {
-    match player.map(|player| player.status.as_str()) {
-        Some(PLAYING) => PLAYING,
-        Some(PAUSED) => PAUSED,
-        _ => STOPPED,
-    }
+/// What BlueZ reads for the player a press would reach; with none, a press finds nothing to play.
+fn playback(player: Option<&Player>) -> Playback {
+    player.map_or(Playback::Stopped, |player| player.playback)
 }
 
 enum Next {
@@ -225,8 +224,8 @@ struct Remote<'a> {
     registered: BTreeSet<String>,
     /// The watcher's count of BlueZ losses when `registered` was last right.
     losses: u64,
-    /// The status BlueZ last read.
-    status: &'static str,
+    /// The status every registered adapter holds, `None` while none is registered.
+    told: Option<Playback>,
     errors: &'a mut ErrorLog,
 }
 
@@ -237,7 +236,8 @@ impl Remote<'_> {
         desktop: &mut Desktop,
         media: &mut watch::Receiver<MediaAdapters>,
     ) -> ControlFlow<()> {
-        let mut calls = match subscribe(&self.connection, &[CALLS_RULE]).await {
+        let calls_rule = format!("type='method_call',path='{REMOTE_PATH}'");
+        let mut calls = match subscribe(&self.connection, &[&calls_rule]).await {
             Ok(calls) => calls,
             Err(error) => {
                 self.errors.note(format!(
@@ -286,7 +286,7 @@ impl Remote<'_> {
     }
 
     /// Registers on each adapter newly offering `Media1`; a BlueZ lost since means none still holds the player.
-    async fn follow(&mut self, media: &mut watch::Receiver<MediaAdapters>, desktop: &Desktop) {
+    async fn follow(&mut self, media: &mut watch::Receiver<MediaAdapters>, desktop: &mut Desktop) {
         let (offered, losses) = {
             let media = media.borrow_and_update();
             (media.adapters.clone(), media.losses)
@@ -296,13 +296,23 @@ impl Remote<'_> {
             self.registered.clear();
         }
         self.registered.retain(|adapter| offered.contains(adapter));
+        if self.registered.is_empty() {
+            self.told = None;
+        }
         let new: Vec<String> = offered.difference(&self.registered).cloned().collect();
         if new.is_empty() {
             return;
         }
-        let status = bluez_status(desktop.choose().await.as_ref());
+        let now = playback(desktop.choose().await.as_ref());
+        let earlier = self.told;
         for adapter in new {
-            self.register(&adapter, status).await;
+            self.register(&adapter, now).await;
+        }
+        // An adapter registered before holds the status told earlier, which a change read just now may have passed.
+        if earlier.is_some() {
+            self.tell(now).await;
+        } else if !self.registered.is_empty() {
+            self.told = Some(now);
         }
     }
 
@@ -330,9 +340,9 @@ impl Remote<'_> {
         }
     }
 
-    /// Sample answer: `()`.
-    async fn register(&mut self, adapter: &str, status: &'static str) {
-        let mut properties = HashMap::from([(STATUS, Variant::from(status))]);
+    /// Sample answer: `()`; a refused adapter is asked again only once the watcher reports it anew.
+    async fn register(&mut self, adapter: &str, now: Playback) {
+        let mut properties = HashMap::from([(STATUS, Variant::from(now.as_str()))]);
         properties.extend(FLAGS.map(|flag| (flag, Variant::from(true))));
         let body = (
             ObjectPath::from_static_str_unchecked(REMOTE_PATH),
@@ -348,7 +358,6 @@ impl Remote<'_> {
         match reply::<()>(call).await {
             Ok(()) => {
                 self.registered.insert(adapter.to_owned());
-                self.status = status;
                 log(&format!(
                     "remote: the stem player is registered on {adapter}"
                 ));
@@ -360,15 +369,20 @@ impl Remote<'_> {
     }
 
     /// Tells BlueZ the status of the player a press would reach, when it changed.
-    async fn mirror(&mut self, desktop: &Desktop) {
+    async fn mirror(&mut self, desktop: &mut Desktop) {
         if self.registered.is_empty() {
             return;
         }
-        let status = bluez_status(desktop.choose().await.as_ref());
-        if status == self.status {
+        let now = playback(desktop.choose().await.as_ref());
+        self.tell(now).await;
+    }
+
+    /// One signal reaches the player on every adapter, as BlueZ follows it by sender and path.
+    async fn tell(&mut self, status: Playback) {
+        if self.told == Some(status) {
             return;
         }
-        let changed = HashMap::from([(STATUS, Variant::from(status))]);
+        let changed = HashMap::from([(STATUS, Variant::from(status.as_str()))]);
         let body = (PLAYER_INTERFACE, changed, Vec::<&str>::new());
         let emitted = self.connection.emit_signal(
             None::<&str>,
@@ -378,7 +392,7 @@ impl Remote<'_> {
             &body,
         );
         match emitted.await {
-            Ok(()) => self.status = status,
+            Ok(()) => self.told = Some(status),
             Err(error) => log(&format!(
                 "remote: cannot tell BlueZ the status: {}",
                 failure(&error)
