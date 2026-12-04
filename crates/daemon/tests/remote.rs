@@ -103,6 +103,46 @@ mod tests {
     }
 
     #[test]
+    fn a_play_goes_to_the_player_that_was_playing_at_the_start() {
+        // Two rigs, so one of them lists the paused player first whatever order the bus lists names in.
+        for playing_first in [true, false] {
+            let mut rig = Rig::new();
+            let (playing, idle) = if playing_first {
+                let playing = rig.player("first", Playback::Playing);
+                (playing, rig.player("second", Playback::Paused))
+            } else {
+                let idle = rig.player("first", Playback::Paused);
+                (rig.player("second", Playback::Playing), idle)
+            };
+            registered(&mut rig, "Playing");
+            playing.set(Playback::Paused);
+            rig.bluez().wait_players(1, "Paused", HANG_LIMIT);
+            press(&rig, Press::Play, &playing, Asked::Play);
+            idle.none_for(QUIET);
+            playing.leave();
+            idle.leave();
+            rig.finish();
+        }
+    }
+
+    #[test]
+    fn a_change_while_a_second_adapter_registers_reaches_both() {
+        let mut rig = Rig::new();
+        let player = rig.player("one", Playback::Playing);
+        registered(&mut rig, "Playing");
+        // The daemon waits on the held skip while the change and the second adapter both arrive.
+        player.hold_asked(true);
+        press(&rig, Press::Next, &player, Asked::Next);
+        player.set(Playback::Paused);
+        let second = rig.bluez().add_adapter();
+        rig.bluez().add_media(&second);
+        rig.bluez().wait_players(2, "Paused", HANG_LIMIT);
+        player.hold_asked(false);
+        player.leave();
+        rig.finish();
+    }
+
+    #[test]
     fn a_bluetoothd_restart_registers_the_player_again() {
         let mut rig = Rig::new();
         let player = rig.player("one", Playback::Playing);
