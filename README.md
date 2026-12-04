@@ -52,6 +52,10 @@ service still starts but without its filesystem sandboxing.
 - **Ear detection.** Take a bud out and Pods pauses your MPRIS media players.
   Put it back and it resumes the ones it paused. Choose whether one bud, both
   buds or nothing pauses them.
+- **Stem presses.** Press once to play or pause, twice for the next track and
+  three times for the previous one. While paused, the AirPods send play for two
+  presses, so they resume instead. The press goes to the player that is
+  playing, else the one that played last.
 - **Auto connect.** Connect your AirPods once with Pods running. After that,
   putting a bud in your ear reconnects them. Auto connect needs the same
   BlueZ setting as the case battery and an adapter that can monitor

@@ -18,6 +18,7 @@ mod owner_file;
 mod paused;
 mod prefs;
 mod proto1;
+mod remote;
 mod signals;
 mod sleep;
 mod socket;
@@ -121,6 +122,10 @@ async fn claim_and_load(paths: &Paths) -> Result<(File, Startup), ExitCode> {
     Ok((lock, startup))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the start of every task reads in order in one place"
+)]
 async fn serve(paths: Paths) -> ExitCode {
     let mut stop = match signals::listen() {
         Ok(stop) => stop,
@@ -207,8 +212,14 @@ async fn serve(paths: Paths) -> ExitCode {
     let keys_writer = tokio::spawn(keys::follow(pairs, startup.keys_file, startup.stored));
     let case_writer = tokio::spawn(case_file::follow(readings, startup.case_file, startup.case));
     // After the bind, so a missing or slow bus never delays the socket or the state file.
-    let bus = tokio::spawn(session_bus(hub.clone(), link.clone(), media_queue));
-    let watcher = tokio::spawn(bluez::watch(link.clone(), watcher_requests, monitor_wanted));
+    let (offering, media) = watch::channel(bluez::MediaAdapters::default());
+    let bus = tokio::spawn(session_bus(hub.clone(), link.clone(), media_queue, media));
+    let watcher = tokio::spawn(bluez::watch(
+        link.clone(),
+        watcher_requests,
+        monitor_wanted,
+        offering,
+    ));
     let suspends = tokio::spawn(sleep::watch(link.clone(), system_bus));
     let (code, driver) = until_stopped(stop.first(), accept, follow, driver, watcher).await;
     if let Some(driver) = driver {
@@ -291,8 +302,13 @@ async fn claim(socket: &Path) -> Result<File, ExitCode> {
     }
 }
 
-/// The interface and the media adapter on one session connection; with no session bus neither runs.
-async fn session_bus(hub: Hub, link: mpsc::Sender<link::Input>, mut media_queue: media::Queue) {
+/// The interface, the media adapter and the stem player on one session connection; with no session bus none runs.
+async fn session_bus(
+    hub: Hub,
+    link: mpsc::Sender<link::Input>,
+    mut media_queue: media::Queue,
+    offering_media: watch::Receiver<bluez::MediaAdapters>,
+) {
     let connection = match dbus::connect().await {
         Ok(connection) => connection,
         Err(error) => {
@@ -303,7 +319,12 @@ async fn session_bus(hub: Hub, link: mpsc::Sender<link::Input>, mut media_queue:
         }
     };
     let interface = dbus::serve(connection.clone(), hub);
-    both(interface, media::run(connection, link, media_queue)).await;
+    // Boxed, as the stem player's future is too large to sit inside the session task's.
+    let players = Box::pin(both(
+        media::run(connection.clone(), link, media_queue),
+        remote::run(connection, offering_media),
+    ));
+    both(interface, players).await;
 }
 
 /// Runs both to their ends inside this task, so an abort drops both, and the connection with them.

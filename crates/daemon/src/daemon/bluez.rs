@@ -49,9 +49,10 @@ pub(super) const SYSTEM_BUS_RETRY_MS: u64 = 5000;
 const NOT_AIRPODS_LOG: &str = "bluez: one device is not AirPods";
 static NOT_AIRPODS_LOGGED: Once = Once::new();
 
-const BLUEZ: &str = "org.bluez";
+pub(super) const BLUEZ: &str = "org.bluez";
 const BUS: &str = "org.freedesktop.DBus";
 const DEVICE_INTERFACE: &str = "org.bluez.Device1";
+pub(super) const MEDIA_INTERFACE: &str = "org.bluez.Media1";
 const ADAPTER_INTERFACE: &str = "org.bluez.Adapter1";
 const OBJECT_MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
@@ -62,7 +63,7 @@ const OBJECTS_RULE: &str =
 const PROPERTIES_RULE: &str = "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path_namespace='/org/bluez',arg0='org.bluez.Device1'";
 const ADAPTER_RULE: &str = "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path_namespace='/org/bluez',arg0='org.bluez.Adapter1'";
 
-const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
+pub(super) const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
 
 const CLASSIFYING: [&str; 4] = ["Connected", "UUIDs", "ServicesResolved", "Modalias"];
 
@@ -70,16 +71,25 @@ const CLASSIFYING: [&str; 4] = ["Connected", "UUIDs", "ServicesResolved", "Modal
 const WORTH_A_READ: [&str; 3] = ["UUIDs", "ServicesResolved", "Modalias"];
 
 /// Every match rule's signals, in the order the connection received them.
-type Signals = IntoStream<JoinMultiple<Vec<Peekable<MessageStream>>>>;
+pub(super) type Signals = IntoStream<JoinMultiple<Vec<Peekable<MessageStream>>>>;
 
 /// Sample: `{/org/bluez/hci0/dev_02_00_00_00_00_01: {"org.bluez.Device1": {"Connected": <true>}}}`
 type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
+
+/// The adapters that offer `Media1`, for the stem player.
+#[derive(Debug, Default)]
+pub(super) struct MediaAdapters {
+    pub(super) adapters: BTreeSet<String>,
+    /// Counts each time BlueZ or the bus to it was lost, which ends every player registered before.
+    pub(super) losses: u64,
+}
 
 /// A call outlives the connection it went out on and ends by its own timeout.
 pub(super) async fn watch(
     inputs: mpsc::Sender<Input>,
     mut requests: mpsc::Receiver<Request>,
     mut monitor_wanted: watch::Receiver<bool>,
+    media: watch::Sender<MediaAdapters>,
 ) {
     let mut errors = ErrorLog::default();
     let mut calls = Calls::default();
@@ -96,6 +106,7 @@ pub(super) async fn watch(
                     retry: None,
                     calls: &mut calls,
                     monitor: &mut monitor,
+                    media: &media,
                 };
                 if watcher
                     .run(&mut requests, &mut monitor_wanted)
@@ -110,6 +121,7 @@ pub(super) async fn watch(
                 failure(&error)
             )),
         }
+        lose_media(&media);
         if tell(&inputs, monitor.forget_bluez()).await.is_break()
             || send(&inputs, DeviceEvent::Lost).await.is_break()
             || wait_to_retry(
@@ -148,6 +160,7 @@ struct Watcher<'a> {
     retry: Option<Pin<Box<Sleep>>>,
     calls: &'a mut Calls,
     monitor: &'a mut Monitor,
+    media: &'a watch::Sender<MediaAdapters>,
 }
 
 impl Watcher<'_> {
@@ -260,6 +273,7 @@ impl Watcher<'_> {
             Some("NameOwnerChanged") => {
                 match self.body::<(String, String, String)>(message, "NameOwnerChanged") {
                     Some((_, _, owner)) if owner.is_empty() => {
+                        lose_media(self.media);
                         let fact = self.monitor.forget_bluez();
                         tell(self.inputs, fact).await?;
                         Some(Change::Lost)
@@ -280,6 +294,10 @@ impl Watcher<'_> {
                     let fact = self.monitor.manager_added(path.as_str(), &self.connection);
                     tell(self.inputs, fact).await?;
                 }
+                if interfaces.contains_key(MEDIA_INTERFACE) {
+                    self.media
+                        .send_if_modified(|media| media.adapters.insert(path.to_string()));
+                }
                 interfaces
                     .get(DEVICE_INTERFACE)
                     .map(|device| Change::Device {
@@ -297,6 +315,10 @@ impl Watcher<'_> {
                 if names(MANAGER_INTERFACE) {
                     let fact = self.monitor.manager_removed(path.as_str());
                     tell(self.inputs, fact).await?;
+                }
+                if names(MEDIA_INTERFACE) {
+                    self.media
+                        .send_if_modified(|media| media.adapters.remove(path.as_str()));
                 }
                 names(DEVICE_INTERFACE).then(|| {
                     self.monitor.forget_device(path.as_str());
@@ -433,6 +455,16 @@ impl Watcher<'_> {
             .filter(|(_, interfaces)| interfaces.contains_key(MANAGER_INTERFACE))
             .map(|(path, _)| path.to_string())
             .collect();
+        let offering_media: BTreeSet<String> = objects
+            .iter()
+            .filter(|(_, interfaces)| interfaces.contains_key(MEDIA_INTERFACE))
+            .map(|(path, _)| path.to_string())
+            .collect();
+        self.media.send_if_modified(|media| {
+            let changed = media.adapters != offering_media;
+            media.adapters = offering_media;
+            changed
+        });
         let devices = objects
             .into_iter()
             .filter_map(|(path, interfaces)| {
@@ -495,7 +527,7 @@ impl Watcher<'_> {
     }
 }
 
-async fn reply<T>(call: impl Future<Output = zbus::Result<Message>>) -> Result<T, String>
+pub(super) async fn reply<T>(call: impl Future<Output = zbus::Result<Message>>) -> Result<T, String>
 where
     T: for<'d> Deserialize<'d> + Type,
 {
@@ -645,6 +677,14 @@ async fn wait_to_retry(
             Retry::CallEnded(call, result) => call_ended(inputs, call, result).await?,
         }
     }
+}
+
+/// bluetoothd or the connection to it is gone, and every player it held with it.
+fn lose_media(media: &watch::Sender<MediaAdapters>) {
+    media.send_modify(|media| {
+        media.adapters.clear();
+        media.losses = media.losses.wrapping_add(1);
+    });
 }
 
 /// Hands the driver what the monitor reads now, if that changed; `Break` once the driver is gone.

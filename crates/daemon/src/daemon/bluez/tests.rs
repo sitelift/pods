@@ -18,7 +18,9 @@ use zbus::{Connection, Message, MessageStream, ObjectPath};
 use super::calls::{self, Calls};
 use super::monitor::Monitor;
 use super::objects::{Candidates, Change, Kind, Properties};
-use super::{DeviceEvent, ErrorLog, Input, Request, Watcher, failure, wait_to_retry};
+use super::{
+    DeviceEvent, ErrorLog, Input, MediaAdapters, Request, Watcher, failure, wait_to_retry,
+};
 use crate::daemon::paused::{on_paused_clock, peers};
 
 /// Long enough for a call the watcher wrongly made to reach the peer.
@@ -71,6 +73,7 @@ struct Kept {
     errors: ErrorLog,
     calls: Calls,
     monitor: Monitor,
+    media: watch::Sender<MediaAdapters>,
 }
 
 impl Kept {
@@ -88,6 +91,7 @@ impl Kept {
             retry: None,
             calls: &mut self.calls,
             monitor: &mut self.monitor,
+            media: &self.media,
         }
     }
 }

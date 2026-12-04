@@ -34,11 +34,11 @@ const PLAYER_PATH: &str = "/org/mpris/MediaPlayer2";
 
 const PLAYER_PREFIX: &str = "org.mpris.MediaPlayer2.";
 
-const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
+pub(super) const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
 
-const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+pub(super) const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
-const PLAYING: &str = "Playing";
+pub(super) const PLAYING: &str = "Playing";
 
 const QUEUE_FULL: &str = "media: request queue full";
 
@@ -181,7 +181,7 @@ async fn pause_playing(session: &Connection, since: &Since<'_>) -> Vec<PlayerOwn
 }
 
 /// The first `PLAYERS_MAX` names under the MPRIS prefix, with one line when there are more.
-async fn list_players(session: &Connection) -> Result<Vec<String>, String> {
+pub(super) async fn list_players(session: &Connection) -> Result<Vec<String>, String> {
     let call = session.call_method(Some(BUS), BUS_PATH, Some(BUS), "ListNames", &());
     let reply = within(call)
         .await
@@ -210,7 +210,7 @@ async fn list_players(session: &Connection) -> Result<Vec<String>, String> {
 }
 
 /// Asks every player at once inside this task and gives the `Some` answers; each ask bounds its own calls.
-async fn ask_each<P, T, F: Future<Output = Option<T>>>(
+pub(super) async fn ask_each<P, T, F: Future<Output = Option<T>>>(
     players: Vec<P>,
     ask: impl Fn(P) -> F,
 ) -> Vec<T> {
@@ -263,7 +263,7 @@ async fn pause_if_playing(
 }
 
 /// The connection that owns `name` now; a name released meanwhile has none.
-async fn owner_of(session: &Connection, name: String) -> Option<PlayerOwner> {
+pub(super) async fn owner_of(session: &Connection, name: String) -> Option<PlayerOwner> {
     let call = session.call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &name);
     // A `GetNameOwner` reply: ":1.42"
     let owner: OwnedUniqueName = call.await.ok()?.body().deserialize().ok()?;
@@ -301,7 +301,7 @@ fn left_the_bus(error: &zbus::Error) -> bool {
     )
 }
 
-async fn call(
+pub(super) async fn call(
     session: &Connection,
     owner: &PlayerOwner,
     interface: &str,
@@ -316,12 +316,17 @@ async fn call(
 
 /// The reply to `Get`, a variant holding the string `Playing`; any other type or text is not playing.
 fn reads_playing(reply: &Message) -> bool {
-    let body = reply.body();
-    body.deserialize::<Variant<'_>>()
-        .is_ok_and(|status| <&str>::try_from(&status).is_ok_and(|status| status == PLAYING))
+    status_of(reply).is_some_and(|status| status == PLAYING)
 }
 
-async fn within<T>(work: impl Future<Output = T>) -> Option<T> {
+/// Sample input: `<"Paused">`, the reply to `Get` of `PlaybackStatus`; any other type has no status.
+pub(super) fn status_of(reply: &Message) -> Option<String> {
+    let body = reply.body();
+    let status = body.deserialize::<Variant<'_>>().ok()?;
+    <&str>::try_from(&status).ok().map(str::to_owned)
+}
+
+pub(super) async fn within<T>(work: impl Future<Output = T>) -> Option<T> {
     timeout(Duration::from_millis(PLAYER_CALL_TIMEOUT_MS), work)
         .await
         .ok()
