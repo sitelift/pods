@@ -49,6 +49,9 @@ pub(crate) enum Playback {
 pub(crate) enum Asked {
     Pause,
     Play,
+    Stop,
+    Next,
+    Previous,
 }
 
 /// Owns `org.mpris.MediaPlayer2.<name>` from `start` until `leave` or the drop.
@@ -86,7 +89,7 @@ struct State {
     /// Status reads received, held ones included.
     reads: usize,
     hold: bool,
-    /// Holds only `Pause` and `Play`, so status reads are still answered.
+    /// Holds only the player commands, so status reads are still answered.
     hold_asked: bool,
     held: Vec<(Message, Request)>,
 }
@@ -113,12 +116,13 @@ impl Playback {
         }
     }
 
-    /// The status after `asked`: a pause leaves a stopped player stopped, a play starts any player.
+    /// The status after `asked`: a pause leaves a stopped player stopped, a play starts any player, a skip changes nothing.
     fn after(self, asked: Asked) -> Self {
         match (asked, self) {
             (Asked::Pause, Self::Playing) => Self::Paused,
-            (Asked::Pause, unchanged) => unchanged,
+            (Asked::Pause | Asked::Next | Asked::Previous, unchanged) => unchanged,
             (Asked::Play, _) => Self::Playing,
+            (Asked::Stop, _) => Self::Stopped,
         }
     }
 }
@@ -392,6 +396,9 @@ impl Request {
         let served = match (path, interface, member) {
             (PLAYER_PATH, PLAYER_INTERFACE, "Pause") => Some(Self::Asked(Asked::Pause)),
             (PLAYER_PATH, PLAYER_INTERFACE, "Play") => Some(Self::Asked(Asked::Play)),
+            (PLAYER_PATH, PLAYER_INTERFACE, "Stop") => Some(Self::Asked(Asked::Stop)),
+            (PLAYER_PATH, PLAYER_INTERFACE, "Next") => Some(Self::Asked(Asked::Next)),
+            (PLAYER_PATH, PLAYER_INTERFACE, "Previous") => Some(Self::Asked(Asked::Previous)),
             (PLAYER_PATH, PROPERTIES, "Get") if asks_status(call) => Some(Self::Status),
             _ => None,
         };

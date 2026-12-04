@@ -10,6 +10,7 @@ use zbus::{Message, ObjectPath, OwnedObjectPath, OwnedVariant, Str, Variant};
 
 use super::barrier::Barrier;
 use super::calls::record;
+use super::media::{MEDIA_INTERFACE, Media};
 use super::monitor::{MANAGER_INTERFACE, Monitors};
 use super::transport::{TRANSPORT_INTERFACE, Transports};
 use super::{
@@ -25,6 +26,7 @@ pub(super) struct Objects {
     pub(super) devices: HashMap<String, Device>,
     transports: Transports,
     pub(super) monitors: Monitors,
+    pub(super) media: Media,
     /// Every change of a device object's connection, its adding and its removal included, oldest first.
     edges: Vec<Edge>,
     /// Each call recorded with when it reached the fake.
@@ -305,6 +307,7 @@ impl Objects {
             let mut interfaces =
                 HashMap::from([(ADAPTER_INTERFACE.to_owned(), adapter.properties())]);
             interfaces.extend(self.monitors.manager_of(&adapter.path));
+            interfaces.extend(self.media.interface_of(&adapter.path));
             (object(&adapter.path).into(), interfaces)
         });
         let devices = self.devices.iter().map(|(path, device)| {
@@ -357,6 +360,9 @@ impl Objects {
         let reply = match (interface, member, path) {
             (Some(MANAGER_INTERFACE), Some(member), Some(path)) if self.monitors.serves(path) => {
                 return self.monitors.answer(call, path, member);
+            }
+            (Some(MEDIA_INTERFACE), Some(member), Some(path)) => {
+                return self.media.answer(call, path, member);
             }
             (Some(MANAGER_INTERFACE), _, _) => {
                 Message::error(&header, UNKNOWN).build(&("No manager on this adapter",))

@@ -22,6 +22,7 @@ use zbus::zvariant::DynamicType;
 use zbus::{Connection, Message, MessageStream};
 
 use super::super::HANG_LIMIT;
+use super::media::PLAYER_CHANGES;
 use super::monitor::{self, Registration};
 use super::{Bluez, Call, DEVICE_INTERFACE, DevicePath, Objects};
 
@@ -132,7 +133,9 @@ impl Deref for FakeBluez {
 }
 
 impl Bluez {
+    /// bluetoothd leaving the bus, which ends every player registered with it.
     pub(crate) fn drop_name(&self) {
+        self.lock().media.forget_all();
         let released = self
             .handle
             .block_on(self.connection.release_name(BLUEZ_NAME));
@@ -244,6 +247,14 @@ fn run(
             &(NAMES_LEAVING,),
         );
         watch.await.unwrap();
+        let changes = connection.call_method(
+            driver,
+            "/org/freedesktop/DBus",
+            driver,
+            "AddMatch",
+            &(PLAYER_CHANGES,),
+        );
+        changes.await.unwrap();
         if own_name {
             connection.request_name(BLUEZ_NAME).await.unwrap();
         }
@@ -284,8 +295,10 @@ fn run(
                 let mut state = objects.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(owner) = name_left(&call) {
                     state.monitors.forget(&owner);
+                    state.media.forget(&owner);
                     continue;
                 }
+                state.media.follow(&call);
                 if call.message_type() != Type::MethodCall {
                     continue;
                 }

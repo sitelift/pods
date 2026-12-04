@@ -2,6 +2,7 @@
 
 mod barrier;
 mod calls;
+pub(crate) mod media;
 pub(crate) mod monitor;
 mod objects;
 mod properties;
